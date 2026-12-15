@@ -23,6 +23,7 @@ import (
 	"github.com/gowvp/owl/internal/conf"
 	"github.com/gowvp/owl/internal/core/ipc"
 	"github.com/gowvp/owl/internal/core/sms"
+	"github.com/gowvp/owl/pkg/gbs"
 	"github.com/gowvp/owl/pkg/zlm"
 	"github.com/ixugo/goddd/pkg/web"
 )
@@ -374,12 +375,24 @@ func (uc *Usecase) preparePreview(c *gin.Context, path string) (string, string, 
 		return "", "", nil
 	}
 	app, stream := c.Query("app"), c.Query("stream")
-	ch, err := uc.GB28181API.ipc.GetChannelByAppStreamOrID(c.Request.Context(), app, stream)
+	lookupApp := app
+	if app == audioApp {
+		lookupApp = "rtp"
+	}
+	ch, err := uc.GB28181API.ipc.GetChannelByAppStreamOrID(c.Request.Context(), lookupApp, stream)
 	if err != nil {
+		if app == audioApp || gbs.IsPlaybackStream(stream) {
+			return "", "", nil
+		}
 		return "", "", fmt.Errorf("预览通道不存在")
 	}
 	// 回退查询可按 ID 找到通道，但必须再次精确验证 app/stream。
-	if ch.GetApp() != app || ch.GetStream() != stream {
+	// 可听副本的 app 是 owl_audio，通道本身仍登记在 rtp。
+	if app == audioApp {
+		if ch.GetApp() != "rtp" || ch.GetStream() != stream {
+			return "", "", fmt.Errorf("预览通道与播放地址不匹配")
+		}
+	} else if ch.GetApp() != app || ch.GetStream() != stream {
 		return "", "", fmt.Errorf("预览通道与播放地址不匹配")
 	}
 	serverID := ch.Config.MediaServerID
@@ -402,7 +415,9 @@ func (uc *Usecase) preparePreview(c *gin.Context, path string) (string, string, 
 		return "", "", fmt.Errorf("读取预览源流失败")
 	}
 	if !hasVideoCodec(info, "") {
-		if protocol := uc.WebHookAPI.protocols[ch.GetType()]; protocol != nil && len(info) == 0 {
+		if app == audioApp {
+			uc.WebHookAPI.ensureAudioBridge(c.Request.Context(), stream)
+		} else if protocol := uc.WebHookAPI.protocols[ch.GetType()]; protocol != nil && len(info) == 0 {
 			if err := protocol.OnStreamNotFound(c.Request.Context(), app, stream); err != nil {
 				return "", "", fmt.Errorf("启动预览源流失败")
 			}

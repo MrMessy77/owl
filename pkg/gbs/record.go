@@ -1,16 +1,18 @@
 package gbs
 
 import (
-	"errors"
+	"context"
 	"fmt"
+	"log/slog"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gowvp/owl/pkg/gbs/sip"
 )
 
-// MessageRecordInfoResponse 目录列表
+// MessageRecordInfoResponse 设备录像检索应答。一次查询可能分成多条 MESSAGE。
 type MessageRecordInfoResponse struct {
 	CmdType  string       `xml:"CmdType"`
 	SN       int          `xml:"SN"`
@@ -19,169 +21,211 @@ type MessageRecordInfoResponse struct {
 	Item     []RecordItem `xml:"RecordList>Item"`
 }
 
-// RecordItem 目录详情
+// RecordItem 单条录像文件。
 type RecordItem struct {
-	// DeviceID 设备编号
-	DeviceID string `xml:"DeviceID" bson:"DeviceID" json:"DeviceID"`
-	// Name 设备名称
-	Name      string `xml:"Name" bson:"Name" json:"Name"`
-	FilePath  string `xml:"FilePath" bson:"FilePath" json:"FilePath"`
-	Address   string `xml:"Address" bson:"Address" json:"Address"`
-	StartTime string `xml:"StartTime" bson:"StartTime" json:"StartTime"`
-	EndTime   string `xml:"EndTime" bson:"EndTime" json:"EndTime"`
-	Secrecy   int    `xml:"Secrecy" bson:"Secrecy" json:"Secrecy"`
-	Type      string `xml:"Type" bson:"Type" json:"Type"`
+	DeviceID  string `xml:"DeviceID"`
+	Name      string `xml:"Name"`
+	FilePath  string `xml:"FilePath"`
+	Address   string `xml:"Address"`
+	StartTime string `xml:"StartTime"`
+	EndTime   string `xml:"EndTime"`
+	Secrecy   int    `xml:"Secrecy"`
+	Type      string `xml:"Type"`
 }
 
-type recordList struct {
-	channelid string
-	resp      chan Records
-	num       int
-	data      [][]int64
-	l         *sync.Mutex
-	s, e      int64
+// RecordSegment 返回给调用方的录像时间段，时间为 Unix 秒。
+type RecordSegment struct {
+	DeviceID string `json:"device_id"`
+	Name     string `json:"name"`
+	FilePath string `json:"file_path"`
+	Address  string `json:"address"`
+	Start    int64  `json:"start"`
+	End      int64  `json:"end"`
+	Type     string `json:"type"`
 }
 
-// 当前获取目录文件设备集合
-var _recordList *sync.Map
+type recordHub struct {
+	mu      sync.Mutex
+	seq     atomic.Uint32
+	waiters map[int]*recordWait
+}
 
-func sipMessageRecordInfo(u Devices, body []byte) error {
-	message := &MessageRecordInfoResponse{}
-	if err := sip.XMLDecode(body, message); err != nil {
-		// logrus.Errorln("Message Unmarshal xml err:", err, "body:", string(body))
-		return err
+type recordWait struct {
+	mu    sync.Mutex
+	items []RecordSegment
+	sum   int
+	seen  bool
+	done  chan struct{}
+	once  sync.Once
+}
+
+func newRecordHub() *recordHub {
+	return &recordHub{waiters: map[int]*recordWait{}}
+}
+
+func (h *recordHub) nextSN() int {
+	n := h.seq.Add(1) % 1000000
+	if n == 0 {
+		n = 1
 	}
-	recordKey := fmt.Sprintf("%s%d", message.DeviceID, message.SN)
-	if list, ok := _recordList.Load(recordKey); ok {
-		info := list.(recordList)
-		info.l.Lock()
-		defer info.l.Unlock()
-		info.num += len(message.Item)
-		var sint, eint int64
-		for _, item := range message.Item {
-			s, _ := time.ParseInLocation("2006-01-02T15:04:05", item.StartTime, time.Local)
-			e, _ := time.ParseInLocation("2006-01-02T15:04:05", item.EndTime, time.Local)
-			sint = s.Unix()
-			eint = e.Unix()
-			if sint < info.s {
-				sint = info.s
-			}
-			if eint > info.e {
-				eint = info.e
-			}
-			info.data = append(info.data, []int64{sint, eint})
-		}
-		if info.num == message.SumNum {
-			// 获取到完整数据
-			info.resp <- transRecordList(info.data)
-		}
-		_recordList.Store(recordKey, info)
-		return nil
+	return int(n)
+}
+
+func (h *recordHub) register(sn int) *recordWait {
+	w := &recordWait{done: make(chan struct{})}
+	h.mu.Lock()
+	h.waiters[sn] = w
+	h.mu.Unlock()
+	return w
+}
+
+func (h *recordHub) remove(sn int) {
+	h.mu.Lock()
+	delete(h.waiters, sn)
+	h.mu.Unlock()
+}
+
+func (h *recordHub) push(sn, sum int, items []RecordSegment) {
+	h.mu.Lock()
+	w := h.waiters[sn]
+	h.mu.Unlock()
+	if w == nil {
+		return
 	}
-	return errors.New("recordlist devices not found")
+	w.add(sum, items)
 }
 
-// Records Records
-type Records struct {
-	// 存在录像的天数
-	DayTotal int          `json:"daynum"`
-	TimeNum  int          `json:"timenum"`
-	Data     []RecordDate `json:"list"`
-}
-
-type RecordDate struct {
-	// 日期
-	Date string `json:"date"`
-	// 时间段
-	Items []RecordInfo `json:"items"`
-}
-
-type RecordInfo struct {
-	Start int64 `json:"start" bson:"start"`
-	End   int64 `json:"end" bson:"end"`
-}
-
-// 将返回的多组数据合并，时间连续的进行合并，最后按照天返回数据，返回为某天内时间段列表
-func transRecordList(data [][]int64) Records {
-	if len(data) == 0 {
-		return Records{}
-	}
-	res := Records{}
-	list := map[string][]RecordInfo{}
-	sort.Slice(data, func(i, j int) bool {
-		return data[i][0] < data[j][0]
-	})
-	newData := [][]int64{}
-	newDataIE := []int64{}
-
-	for x, d := range data {
-		if x == 0 {
-			newDataIE = d
+func (w *recordWait) add(sum int, items []RecordSegment) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.seen = true
+	w.sum = sum
+	for _, item := range items {
+		if containsSegment(w.items, item) {
 			continue
 		}
-		if d[0] == newDataIE[1] {
-			newDataIE[1] = d[1]
-		} else {
-			newData = append(newData, newDataIE)
-			newDataIE = d
+		w.items = append(w.items, item)
+	}
+	if sum == 0 || len(w.items) >= sum {
+		w.finish()
+	}
+}
+
+func (w *recordWait) finish() {
+	w.once.Do(func() { close(w.done) })
+}
+
+func (w *recordWait) snapshot() (items []RecordSegment, seen bool, sum int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := append([]RecordSegment(nil), w.items...)
+	sort.Slice(out, func(i, j int) bool { return out[i].Start < out[j].Start })
+	return out, w.seen, w.sum
+}
+
+func containsSegment(items []RecordSegment, item RecordSegment) bool {
+	for _, old := range items {
+		if old.Start == item.Start && old.End == item.End && old.FilePath == item.FilePath && old.DeviceID == item.DeviceID {
+			return true
 		}
 	}
-	newData = append(newData, newDataIE)
-	var cs, ce time.Time
-	dates := []string{}
-	for _, d := range newData {
-		s := time.Unix(d[0], 0)
-		e := time.Unix(d[1], 0)
-		cs, _ = time.ParseInLocation("20060102", s.Format("20060102"), time.Local)
-		for {
-			ce = cs.Add(24 * time.Hour)
-			if e.Unix() >= ce.Unix() {
-				// 当前时段跨天
-				if v, ok := list[cs.Format("2006-01-02")]; ok {
-					list[cs.Format("2006-01-02")] = append(v, RecordInfo{
-						Start: sip.Max(s.Unix(), cs.Unix()),
-						End:   ce.Unix() - 1,
-					})
-				} else {
-					list[cs.Format("2006-01-02")] = []RecordInfo{
-						{
-							Start: sip.Max(s.Unix(), cs.Unix()),
-							End:   ce.Unix() - 1,
-						},
-					}
-					dates = append(dates, cs.Format("2006-01-02"))
-					res.DayTotal++
-				}
-				res.TimeNum++
-				cs = ce
-			} else {
-				if v, ok := list[cs.Format("2006-01-02")]; ok {
-					list[cs.Format("2006-01-02")] = append(v, RecordInfo{
-						Start: sip.Max(s.Unix(), cs.Unix()),
-						End:   e.Unix(),
-					})
-				} else {
-					list[cs.Format("2006-01-02")] = []RecordInfo{
-						{
-							Start: sip.Max(s.Unix(), cs.Unix()),
-							End:   e.Unix(),
-						},
-					}
-					dates = append(dates, cs.Format("2006-01-02"))
-					res.DayTotal++
-				}
-				res.TimeNum++
-				break
-			}
+	return false
+}
+
+func segmentsFromItems(items []RecordItem) []RecordSegment {
+	out := make([]RecordSegment, 0, len(items))
+	for _, item := range items {
+		start, ok := parseRecordTime(item.StartTime)
+		if !ok {
+			continue
 		}
-	}
-	resData := []RecordDate{}
-	for _, date := range dates {
-		resData = append(resData, RecordDate{
-			Date:  date,
-			Items: list[date],
+		end, ok := parseRecordTime(item.EndTime)
+		if !ok || end <= start {
+			continue
+		}
+		out = append(out, RecordSegment{
+			DeviceID: item.DeviceID,
+			Name:     item.Name,
+			FilePath: item.FilePath,
+			Address:  item.Address,
+			Start:    start,
+			End:      end,
+			Type:     item.Type,
 		})
 	}
-	res.Data = resData
-	return res
+	return out
+}
+
+func parseRecordTime(value string) (int64, bool) {
+	for _, layout := range []string{"2006-01-02T15:04:05", "2006-01-02 15:04:05"} {
+		t, err := time.ParseInLocation(layout, value, time.Local)
+		if err == nil {
+			return t.Unix(), true
+		}
+	}
+	return 0, false
+}
+
+// sipMessageRecordInfo 接收设备分片返回的录像列表。
+func (g *GB28181API) sipMessageRecordInfo(ctx *sip.Context) {
+	msg, err := decodeRecordInfo(ctx.Request.Body())
+	if err != nil {
+		slog.Error("RecordInfo 解析失败", "err", err)
+		ctx.String(400, "xml err")
+		return
+	}
+	if g.records != nil {
+		g.records.push(msg.SN, msg.SumNum, segmentsFromItems(msg.Item))
+	}
+	ctx.String(200, "OK")
+}
+
+func decodeRecordInfo(body []byte) (*MessageRecordInfoResponse, error) {
+	msg := &MessageRecordInfoResponse{}
+	if err := sip.XMLDecode(body, msg); err != nil {
+		return nil, err
+	}
+	return msg, nil
+}
+
+// QueryRecords 向录像机查询通道在时间范围内的录像。
+// 设备按 SumNum 分多条 MESSAGE 回传，收齐或超时后返回已收到的片段。
+func (g *GB28181API) QueryRecords(ctx context.Context, deviceID, channelID string, start, end time.Time) ([]RecordSegment, error) {
+	if g.svr == nil || g.records == nil {
+		return nil, fmt.Errorf("sip server not ready")
+	}
+	if !end.After(start) {
+		return nil, fmt.Errorf("invalid record range")
+	}
+	dev, ok := g.svr.memoryStorer.Load(deviceID)
+	if !ok || !dev.IsOnline {
+		return nil, ErrDeviceOffline
+	}
+
+	sn := g.records.nextSN()
+	wait := g.records.register(sn)
+	defer g.records.remove(sn)
+
+	body := sip.GetRecordInfoXML(channelID, sn, start.Unix(), end.Unix())
+	slog.Info("查询设备录像", "device_id", deviceID, "channel_id", channelID, "sn", sn, "start", start, "end", end)
+	if _, err := g.svr.wrapRequest(dev, sip.MethodMessage, &sip.ContentTypeXML, body); err != nil {
+		return nil, err
+	}
+
+	timer := time.NewTimer(15 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-wait.done:
+		items, _, _ := wait.snapshot()
+		return items, nil
+	case <-timer.C:
+		items, seen, sum := wait.snapshot()
+		if seen && (sum == 0 || len(items) > 0) {
+			slog.Info("录像查询在超时前返回部分结果", "sn", sn, "got", len(items), "sum", sum)
+			return items, nil
+		}
+		return nil, fmt.Errorf("录像查询超时")
+	}
 }

@@ -24,6 +24,7 @@ type GB28181API struct {
 	core ipc.Adapter
 
 	catalog *sip.Collector[Channels]
+	records *recordHub
 
 	// TODO: 待替换成 redis
 	streams *conc.Map[string, *Streams]
@@ -42,6 +43,7 @@ func NewGB28181API(cfg *conf.Bootstrap, store ipc.Adapter, sms *sms.NodeManager)
 			return c1.ChannelID == c2.ChannelID
 		}),
 		streams: &conc.Map[string, *Streams]{},
+		records: newRecordHub(),
 	}
 	go g.catalog.Start(func(s string, channel []*Channels) {
 		// 零值不做变更，没有通道又何必注册上来

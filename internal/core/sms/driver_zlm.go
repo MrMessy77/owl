@@ -175,6 +175,7 @@ func (d *ZLMDriver) Setup(ctx context.Context, ms *MediaServer, webhookURL strin
 		// general.unready_frame_cache=50: 流未 ready 期间最多缓 50 帧(约 2 秒), 避免冷启动积压过多历史帧。
 		// general.mergeWriteMS=100: 写合并控制在 100ms, 平衡 TCP 发包碎片与延迟(默认 300ms 偏高)。
 		ProtocolAddMuteAudio:     new("0"),
+		ProtocolEnableAudio:      new("1"),
 		RtpLowLatency:            new("1"),
 		RtspLowLatency:           new("1"),
 		GeneralUnreadyFrameCache: new("50"),

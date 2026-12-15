@@ -161,11 +161,14 @@ func registerGB28181(g gin.IRouter, api IPCAPI, handler ...gin.HandlerFunc) {
 	// 统一的通道管理 API（支持所有协议）
 	{
 		group := g.Group("/channels", handler...)
-		group.GET("", web.WrapH(api.listChannels))                   // 通道列表（所有协议）
-		group.POST("", web.WrapH(api.createChannel))                 // 添加通道（RTMP/RTSP）
-		group.PUT("/:id", web.WrapH(api.updateChannel))              // 修改通道（所有协议）
-		group.DELETE("/:id", web.WrapH(api.deleteChannel))           // 删除通道（RTMP/RTSP）
-		group.POST("/:id/play", web.WrapH(api.play))                 // 播放（所有协议）
+		group.GET("", web.WrapH(api.listChannels))             // 通道列表（所有协议）
+		group.POST("", web.WrapH(api.createChannel))           // 添加通道（RTMP/RTSP）
+		group.PUT("/:id", web.WrapH(api.updateChannel))        // 修改通道（所有协议）
+		group.DELETE("/:id", web.WrapH(api.deleteChannel))     // 删除通道（RTMP/RTSP）
+		group.POST("/:id/play", web.WrapH(api.play))           // 播放（所有协议）
+		group.GET("/:id/records", web.WrapH(api.queryRecords)) // 国标设备录像检索
+		group.POST("/:id/playback", web.WrapH(api.playback))   // 国标设备录像回放
+		group.POST("/:id/playback/stop", web.WrapH(api.stopPlayback))
 		group.POST("/:id/snapshot", web.WrapH(api.refreshSnapshot))  // 图像抓拍（所有协议）
 		group.GET("/:id/snapshot", api.getSnapshot)                  // 获取图像（所有协议）
 		group.POST("/:id/zones", web.WrapH(api.addZone))             // 添加区域（所有协议）
@@ -443,7 +446,11 @@ func (a IPCAPI) play(c *gin.Context, in *channelIDInput) (*playOutput, error) {
 		return nil, err
 	}
 
-	stream = app + "/" + appStream
+	sourceApp := app
+	if bz.IsGB28181(channelID) {
+		app = gbPlayApp(svr, a.uc.Conf.MediaSnapshot().PreviewFFmpeg)
+	}
+	stream = sourceApp + "/" + appStream
 
 	host = c.Request.Host
 	if l := strings.Split(c.Request.Host, ":"); len(l) == 2 {

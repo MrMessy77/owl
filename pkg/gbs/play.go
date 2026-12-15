@@ -14,7 +14,6 @@ import (
 	wsnotify "github.com/gowvp/owl/internal/notify"
 	"github.com/gowvp/owl/pkg/gbs/sip"
 	"github.com/gowvp/owl/pkg/zlm"
-	sdp "github.com/panjjo/gosdp"
 )
 
 type PlayInput struct {
@@ -209,57 +208,7 @@ func GetIP(input string) (string, error) {
 // 为什么 deviceID 和 channelID 分开传: Origin Username 应填设备 ID（GB28181 规范），
 // 而 Subject 等其他字段需要通道 ID，两者不可混用。
 func buildPlaySDP(deviceID, channelID, ip string, port int, streamMode int8, ssrc string) []byte {
-	protocol := "TCP/RTP/AVP"
-	if streamMode == 0 {
-		protocol = "RTP/AVP"
-	}
-
-	video := sdp.Media{
-		Description: sdp.MediaDescription{
-			Type:     "video",
-			Port:     port,
-			Formats:  []string{"96", "97", "98", "99"},
-			Protocol: protocol,
-		},
-	}
-	video.AddAttribute("recvonly")
-
-	switch streamMode {
-	case 1:
-		video.AddAttribute("setup", "passive")
-		video.AddAttribute("connection", "new")
-	case 2:
-		video.AddAttribute("setup", "active")
-		video.AddAttribute("connection", "new")
-	}
-	video.AddAttribute("rtpmap", "96", "PS/90000")
-	video.AddAttribute("rtpmap", "97", "MPEG4/90000")
-	video.AddAttribute("rtpmap", "98", "H264/90000")
-	video.AddAttribute("rtpmap", "99", "H265/90000")
-
-	msg := &sdp.Message{
-		Version: 0,
-		Origin: sdp.Origin{
-			Username:    deviceID,
-			NetworkType: "IN",
-			AddressType: "IP4",
-			Address:     ip,
-		},
-		Name: "Play",
-		URI:  fmt.Sprintf("%s:0", channelID),
-		Connection: sdp.ConnectionData{
-			NetworkType: "IN",
-			AddressType: "IP4",
-			IP:          net.ParseIP(ip),
-		},
-		Timing: []sdp.Timing{{}},
-		Medias: []sdp.Media{video},
-		SSRC:   ssrc,
-	}
-
-	body := msg.Append(nil).AppendTo(nil)
-	body = append(body, "f=v/////a/1/8/1\r\n"...)
-	return body
+	return buildSessionSDP("Play", deviceID, channelID, ip, port, streamMode, ssrc, time.Time{}, time.Time{})
 }
 
 // sipPlayPush2 向摄像机发送 INVITE 请求拉取实时流。
@@ -274,97 +223,7 @@ func buildPlaySDP(deviceID, channelID, ip string, port int, streamMode int8, ssr
 //     否则设备无法将信令与 RTP 流绑定，导致不推流。
 //  2. Subject 格式：`<channel_id>:<sender_ssrc>,<sip_server_id>:0`。
 func (g *GB28181API) sipPlayPush2(ch *Channel, in *PlayInput, port int, stream *Streams) error {
-	cfg := g.sipConfig()
-	address := g.svr.addressFor(cfg)
-	ipstr := in.SMS.GetSDPIP()
-	ip4str, err := GetIP(ipstr)
-	if err != nil {
-		slog.Error("域名解析失败", "域名", ipstr, "错误", err)
-		return err
-	}
-	slog.Info("域名解析成功", "原始域名", ipstr, "解析IP", ip4str)
-
-	// SSRC 已在 Play 中提前分配并绑定到 ZLM 端口，此处直接使用
-	ssrc := stream.ssrc
-
-	body := buildPlaySDP(in.Channel.DeviceID, ch.ChannelID, ip4str, port, in.StreamMode, ssrc)
-	slog.Debug("INVITE SDP", "ssrc", ssrc, "channelID", ch.ChannelID, "body", string(body))
-
-	dev := ch.device
-	conn := dev.conn
-	source := dev.source
-
-	transport := "UDP"
-	if source != nil && source.Network() == "tcp" {
-		transport = "TCP"
-	}
-
-	// Via Host 优先级: 配置 sip.host → conn.LocalAddr → fromAddress LAN IP
-	viaHost := resolveHost(cfg.Host)
-	if viaHost == "" && conn != nil {
-		if host, _, err := net.SplitHostPort(conn.LocalAddr().String()); err == nil {
-			viaHost = host
-		}
-	}
-	if viaHost == "" {
-		viaHost = address.URI.FHost
-	}
-
-	deviceHost := cfg.GetDomain()
-	if source != nil {
-		deviceHost = source.String()
-	}
-	toURI, _ := sip.ParseURI(fmt.Sprintf("sip:%s@%s", ch.ChannelID, deviceHost))
-	toAddr := &sip.Address{URI: toURI, Params: sip.NewParams()}
-
-	// Contact: 纯地址不带 DisplayName
-	contact := &sip.Address{URI: address.URI, Params: sip.NewParams()}
-
-	fromURI, _ := sip.ParseURI(fmt.Sprintf("sip:%s@%s", cfg.ID, cfg.GetDomain()))
-	hb := sip.NewHeaderBuilder().
-		SetMethod(sip.MethodInvite).
-		SetTo(toAddr).
-		SetContact(contact).
-		AddVia(&sip.ViaHop{
-			ProtocolName:    "SIP",
-			ProtocolVersion: "2.0",
-			Transport:       transport,
-			Host:            viaHost,
-			Params:          sip.NewParams().Add("branch", sip.String{Str: sip.GenerateBranch()}),
-		}).
-		SetFrom(&sip.Address{URI: fromURI, Params: sip.NewParams().Add("tag", sip.String{Str: sip.RandString(5)})}).
-		SetContentType(&sip.ContentTypeSDP).
-		SetSubject(fmt.Sprintf("%s:%s,%s:%s", ch.ChannelID, ssrc, cfg.ID, "0"))
-
-	req := sip.NewRequest("", sip.MethodInvite, toAddr.URI, sip.DefaultSipVersion, hb.Build(), body)
-	req.SetDestination(source)
-	req.SetConnection(conn)
-
-	slog.Debug("INVITE 完整报文", "request", req.String())
-
-	tx, err := g.svr.Request(req)
-	if err != nil {
-		slog.Error("INVITE 发送失败", "channelID", ch.ChannelID, "ssrc", ssrc, "err", err)
-		return err
-	}
-	resp, err := sipResponse(tx)
-	if err != nil {
-		slog.Error("INVITE 等待响应失败", "channelID", ch.ChannelID, "ssrc", ssrc, "err", err)
-		return err
-	}
-
-	if contact, _ := resp.Contact(); contact == nil {
-		resp.AppendHeader(&sip.ContactHeader{
-			DisplayName: address.DisplayName,
-			Address:     &sip.URI{FUser: sip.String{Str: cfg.ID}, FHost: cfg.GetDomain()},
-			Params:      sip.NewParams(),
-		})
-	}
-
-	stream.Resp = resp
-
-	ackReq := sip.NewRequestFromResponse(sip.MethodACK, resp)
-	return tx.Request(ackReq)
+	return g.sipInvite(ch, in.Channel.DeviceID, in.StreamMode, in.SMS.GetSDPIP(), port, stream, "Play", time.Time{}, time.Time{})
 }
 
 // sip 请求播放

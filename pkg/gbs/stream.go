@@ -5,6 +5,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/gowvp/owl/internal/core/sms"
 	"github.com/gowvp/owl/pkg/gbs/sip"
 )
 
@@ -48,6 +49,8 @@ type Streams struct {
 	ssrc string        // 国标ssrc 10进制字符串
 	Ext  int64         `json:"-" gorm:"-"` // 流等待过期时间
 	Resp *sip.Response `json:"-" gorm:"-"`
+	// media 仅历史回放使用，停止时关闭当时打开的 RTP 端口。
+	media *sms.MediaServer
 }
 
 // 当前系统中存在的流列表

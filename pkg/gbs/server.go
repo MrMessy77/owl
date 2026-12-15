@@ -80,7 +80,7 @@ func NewServer(cfg *conf.Bootstrap, store ipc.Adapter, sc sms.Core) (*Server, fu
 	msg.Handle("PresetQuery", api.handlePresetQuery)
 	msg.Handle("ConfigDownload", api.sipMessageConfigDownload)
 	msg.Handle("DeviceConfig", api.handleDeviceConfig)
-	// msg.Handle("RecordInfo", api.handlerMessage)
+	msg.Handle("RecordInfo", api.sipMessageRecordInfo)
 
 	c := Server{
 		Server:       svr,
@@ -212,6 +212,18 @@ func (s *Server) QueryCatalog(deviceID string) error {
 
 func (s *Server) Play(in *PlayInput) error {
 	return s.gb.Play(in)
+}
+
+func (s *Server) QueryRecords(ctx context.Context, deviceID, channelID string, start, end time.Time) ([]RecordSegment, error) {
+	return s.gb.QueryRecords(ctx, deviceID, channelID, start, end)
+}
+
+func (s *Server) Playback(in *PlaybackInput) (string, error) {
+	return s.gb.Playback(in)
+}
+
+func (s *Server) StopPlayback(ctx context.Context, streamID string) error {
+	return s.gb.StopPlayback(ctx, streamID)
 }
 
 func (s *Server) StopPlay(ctx context.Context, in *StopPlayInput) error {

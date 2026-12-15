@@ -32,6 +32,7 @@ type WebHookAPI struct {
 	uc            *Usecase
 
 	protocols map[string]ipc.Protocoler
+	audio     *audioBridge
 }
 
 func NewWebHookAPI(core sms.Core, conf *conf.Bootstrap, gbs *gbs.Server, ipcBundle IPCBundle, recordingCore recording.Core, eventCore event.Core) WebHookAPI {
@@ -44,6 +45,7 @@ func NewWebHookAPI(core sms.Core, conf *conf.Bootstrap, gbs *gbs.Server, ipcBund
 		log:           slog.With("hook", "zlm"),
 		gbs:           gbs,
 		protocols:     ipcBundle.Protocols,
+		audio:         newAudioBridge(),
 	}
 }
 
@@ -127,6 +129,14 @@ func (w WebHookAPI) onPublish(c *gin.Context, in *onPublishInput) (*onPublishOut
 			EnableMp4: &no, EnableHls: &no, EnableHlsFmp4: &no, EnableRtmp: &no,
 			EnableTs: &no, EnableFmp4: &no, Mp4AsPlayer: &no, AutoClose: &no}, nil
 	}
+	if in.App == audioApp {
+		if !w.allowAudioPublish(in.Params) {
+			return &onPublishOutput{DefaultOutput: DefaultOutput{Code: 1, Msg: "音频流转推鉴权失败"}}, nil
+		}
+		yes, no := true, false
+		return &onPublishOutput{DefaultOutput: newDefaultOutputOK(), EnableAudio: &yes, EnableRtmp: &yes, EnableRtsp: &yes,
+			EnableHlsFmp4: &yes, EnableMp4: &no, EnableHls: &no, AutoClose: &no}, nil
+	}
 	ctx := c.Request.Context()
 	w.log.Info("webhook onPublish", "app", in.App, "stream", in.Stream, "schema", in.Schema, "mediaServerID", in.MediaServerID)
 
@@ -136,13 +146,13 @@ func (w WebHookAPI) onPublish(c *gin.Context, in *onPublishInput) (*onPublishOut
 	// 获取协议适配器，检查是否实现了 OnPublisher 接口
 	protocol, ok := w.protocols[channelType]
 	if !ok {
-		return &onPublishOutput{DefaultOutput: newDefaultOutputOK()}, nil
+		return publishWithAudio(), nil
 	}
 
 	publisher, ok := protocol.(ipc.OnPublisher)
 	if !ok {
-		// 协议不需要推流鉴权，直接通过
-		return &onPublishOutput{DefaultOutput: newDefaultOutputOK()}, nil
+		// 协议不需要推流鉴权，直接通过。国标 PS 里的 G.711 必须保留。
+		return publishWithAudio(), nil
 	}
 
 	// 解析参数
@@ -169,7 +179,12 @@ func (w WebHookAPI) onPublish(c *gin.Context, in *onPublishInput) (*onPublishOut
 		return &onPublishOutput{Code: 1, Msg: "鉴权失败"}, nil
 	}
 
-	return &onPublishOutput{DefaultOutput: newDefaultOutputOK()}, nil
+	return publishWithAudio(), nil
+}
+
+func publishWithAudio() *onPublishOutput {
+	yes := true
+	return &onPublishOutput{DefaultOutput: newDefaultOutputOK(), EnableAudio: &yes}
 }
 
 // onStreamChanged rtsp/rtmp 流注册或注销时触发此事件；此事件对回复不敏感。
@@ -187,6 +202,21 @@ func (w WebHookAPI) onStreamChanged(c *gin.Context, in *onStreamChangedInput) (D
 		app = in.AppName
 	}
 	if app == previewApp && w.uc.previewEnabled() {
+		return newDefaultOutputOK(), nil
+	}
+	if app == audioApp {
+		if !in.Regist {
+			w.stopAudioBridge(stream)
+		}
+		return newDefaultOutputOK(), nil
+	}
+	if gbs.IsPlaybackStream(stream) {
+		if !in.Regist {
+			w.stopAudioBridge(stream)
+			if w.gbs != nil {
+				_ = w.gbs.StopPlayback(ctx, stream)
+			}
+		}
 		return newDefaultOutputOK(), nil
 	}
 
@@ -245,6 +275,10 @@ func (w WebHookAPI) onPlay(c *gin.Context, in *onPublishInput) (DefaultOutput, e
 	ctx := c.Request.Context()
 	w.log.InfoContext(ctx, "webhook onPlay", "app", in.App, "stream", in.Stream, "schema", in.Schema)
 
+	// 历史回放使用独立流 ID，不能写成通道的实时播放状态。
+	if gbs.IsPlaybackStream(in.Stream) {
+		return newDefaultOutputOK(), nil
+	}
 	// 更新通道的播放状态（所有协议统一处理）
 	if _, err := w.ipcCore.UpdateChannelPlaying(ctx, in.Stream, true); err != nil {
 		w.log.WarnContext(ctx, "更新播放状态失败", "stream", in.Stream, "err", err)
@@ -264,6 +298,17 @@ func (w WebHookAPI) onStreamNoneReader(c *gin.Context, in *onStreamNoneReaderInp
 	if in.App == previewApp && w.uc.previewEnabled() {
 		// 由转码管理器等待空闲宽限期后回收，避免预览刚注册就被关闭。
 		return onStreamNoneReaderOutput{Close: w.uc == nil || !w.uc.preview.managed(in.MediaServerID, in.Stream)}, nil
+	}
+	if in.App == audioApp {
+		w.stopAudioBridge(in.Stream)
+		return onStreamNoneReaderOutput{Close: true}, nil
+	}
+	if gbs.IsPlaybackStream(in.Stream) {
+		w.stopAudioBridge(in.Stream)
+		if w.gbs != nil {
+			_ = w.gbs.StopPlayback(c.Request.Context(), in.Stream)
+		}
+		return onStreamNoneReaderOutput{Close: true}, nil
 	}
 	ctx := c.Request.Context()
 	w.log.InfoContext(ctx, "webhook onStreamNoneReader", "app", in.App, "stream", in.Stream, "mediaServerID", in.MediaServerID)
@@ -306,6 +351,12 @@ func (w WebHookAPI) onStreamNoneReader(c *gin.Context, in *onStreamNoneReaderInp
 // https://docs.zlmediakit.com/zh/guide/media_server/web_hook_api.html#_17%E3%80%81on-rtp-server-timeout
 func (w WebHookAPI) onRTPServerTimeout(c *gin.Context, in *onRTPServerTimeoutInput) (DefaultOutput, error) {
 	w.log.InfoContext(c.Request.Context(), "webhook onRTPServerTimeout", "local_port", in.LocalPort, "ssrc", in.SSRC, "stream_id", in.StreamID, "mediaServerID", in.MediaServerID)
+	if gbs.IsPlaybackStream(in.StreamID) {
+		w.stopAudioBridge(in.StreamID)
+		if w.gbs != nil {
+			_ = w.gbs.StopPlayback(c.Request.Context(), in.StreamID)
+		}
+	}
 	return newDefaultOutputOK(), nil
 }
 
@@ -321,12 +372,19 @@ func (w WebHookAPI) onStreamNotFound(c *gin.Context, in *onStreamNotFoundInput) 
 	if in.StreamName == "" {
 		stream = in.Stream
 		app = in.App
-		if !(in.Schema == "rtmp" || in.Schema == "rtsp") {
-			return newDefaultOutputOK(), nil
-		}
+	}
+	if app == audioApp {
+		w.ensureAudioBridge(ctx, stream)
+		return newDefaultOutputOK(), nil
+	}
+	if in.StreamName == "" && !(in.Schema == "rtmp" || in.Schema == "rtsp") {
+		return newDefaultOutputOK(), nil
 	}
 
 	if app == previewApp && w.uc.previewEnabled() {
+		return newDefaultOutputOK(), nil
+	}
+	if gbs.IsPlaybackStream(stream) {
 		return newDefaultOutputOK(), nil
 	}
 	// 通过 app+stream 查询通道获取类型，支持自定义 app/stream
@@ -345,7 +403,7 @@ func (w WebHookAPI) onStreamNotFound(c *gin.Context, in *onStreamNotFoundInput) 
 // ZLM 在 MP4 切片完成时会触发此回调，将录像信息入库
 // https://docs.zlmediakit.com/zh/guide/media_server/web_hook_api.html#_8%E3%80%81on-record-mp4
 func (w WebHookAPI) onRecordMP4(c *gin.Context, in *onRecordMP4Input) (DefaultOutput, error) {
-	if in.App == previewApp && w.uc.previewEnabled() {
+	if in.App == previewApp && w.uc.previewEnabled() || in.App == audioApp || gbs.IsPlaybackStream(in.Stream) {
 		return newDefaultOutputOK(), nil
 	}
 	ctx := c.Request.Context()
